@@ -62,6 +62,9 @@
   <h1>ZCode 群控台</h1>
   <span class="meta" id="meta">加载中…</span>
   <div class="spacer"></div>
+  <button id="openall" class="layout-btn" title="v4 设备改用独立窗口平铺；Z.ai/BigModel 只需登录一次，所有窗口共享登录态">全部窗口</button>
+  <button id="reloadall" class="layout-btn" title="登录一次后刷新所有已打开的 v4 窗口，让它们复用登录态">刷新窗口</button>
+  <span style="width:1px;height:20px;background:var(--stroke);"></span>
   <button class="layout-btn active" data-g="1" title="单屏">单屏</button>
   <button class="layout-btn" data-g="2" title="双列">双列</button>
   <button class="layout-btn" data-g="4" title="四宫格">四宫格</button>
@@ -73,7 +76,7 @@
   </aside>
   <main id="grid" class="g1"></main>
 </div>
-<div class="hintbar">凭据来自手机端扫码绑定，PC 直连官方云建立独立会话。注意：官方 relay 同一桌面只允许一个活跃终端——手机和 PC 同时连同一台时会互相接管（后连接/刷新的一端生效，另一端显示等待属正常）。格子卡在「Authenticating」时点「刷新」重试；手机想还回控制权，把手机上该会话页切后台即可。</div>
+<div class="hintbar">v4 设备默认用独立窗口打开：首次在任意窗口登录 Z.ai/BigModel，同一浏览器的所有窗口共享登录态，不用反复登录；窗口会自动平铺，左侧点击可把对应窗口提到前台。v3 设备仍用格子模式。注意：官方 relay 同一桌面只允许一个活跃终端——手机和 PC 同时连同一台时会互相接管（后连接/刷新的一端生效，另一端显示等待属正常）。</div>
 <div id="toast"></div>
 <div id="secwarn" style="display:none; position:fixed; inset:0; background:rgba(0,0,0,.92); z-index:99; overflow:auto; padding:32px;">
   <div style="max-width:640px; margin:40px auto; background:var(--card); border:1px solid var(--stroke); border-radius:14px; padding:28px;">
@@ -99,7 +102,7 @@
 <script>
 const qs = new URLSearchParams(location.search);
 const token = qs.get('token') || '';
-const state = { devices: [], tiles: [], layout: '1', nextSlot: 0, credsByKey: {}, lastVersion: null, popped: {} };
+const state = { devices: [], tiles: [], layout: '1', nextSlot: 0, credsByKey: {}, lastVersion: null, popped: {}, windows: new Map() };
 
 function toast(msg) {
   const el = document.getElementById('toast');
@@ -117,6 +120,16 @@ function statusOf(d) {
   return { key: 'unknown', label: '凭据未检测' };
 }
 const pad = n => String(n).padStart(2, '0');
+
+/** v4 设备在 PC 上以独立窗口运行，窗口开着就视为「已打开」；凭据健康度仍以手机回写为准。 */
+function deviceStatus(d) {
+  if (d.url && d.url.indexOf('/remote/v4') !== -1) {
+    const key = d.mid || ('name:' + d.name);
+    const win = state.windows.get(key);
+    if (win && !win.win.closed) return { key: 'valid', label: '窗口已打开' };
+  }
+  return statusOf(d);
+}
 
 async function loadDevices() {
   let data = null;
@@ -158,12 +171,15 @@ async function loadDevices() {
   renderSidebar();
   renderMeta();
   renderTileBars();
+  if (!state.tiles.length) renderGrid();
 }
 
 function renderMeta() {
   const stale = state.devices.filter(d => d.credStatus === 'stale').length;
+  const winCount = [...state.windows.values()].filter(v => !v.win.closed).length;
   document.getElementById('meta').textContent =
-    state.devices.length + ' 台桌面 · ' + state.tiles.length + ' 个会话窗口'
+    state.devices.length + ' 台桌面 · ' + state.tiles.length + ' 个格子'
+    + (winCount ? ' · ' + winCount + ' 个独立窗口' : '')
     + (stale ? ' · ' + stale + ' 台凭据失效' : '');
 }
 
@@ -178,10 +194,12 @@ function renderSidebar() {
     const el = document.createElement('div');
     el.className = 'device';
     const when = new Date(d.boundAt);
-    const st = statusOf(d);
+    const st = deviceStatus(d);
+    const v4 = isV4(d);
     el.innerHTML = '<div class="name"><span class="dot ' + st.key + '"></span>' + escapeHtml(d.name) + '</div>'
       + '<div class="when">绑定于 ' + pad(when.getMonth()+1) + '-' + pad(when.getDate()) + ' · ' + escapeHtml(st.label) + '</div>'
-      + '<div class="open-hint">点击打开 · <a href="#" data-popout="1" style="color:var(--accent);text-decoration:none;">新窗口打开</a> · <a href="#" data-copy="1" style="color:var(--dim);text-decoration:none;">复制链接</a></div>';
+      + '<div class="open-hint">' + (v4 ? 'v4 · 点击在独立窗口打开（登录一次全共享）' : '点击打开')
+      + ' · <a href="#" data-popout="1" style="color:var(--accent);text-decoration:none;">新窗口打开</a> · <a href="#" data-copy="1" style="color:var(--dim);text-decoration:none;">复制链接</a></div>';
     el.onclick = (ev) => {
       const a = ev.target.closest && ev.target.closest('a');
       if (a && a.dataset.copy) {
@@ -196,7 +214,11 @@ function renderSidebar() {
         return;
       }
       if (a) return;
-      openTile(d);
+      if (v4) {
+        openDeviceWindow(d);
+      } else {
+        openTile(d);
+      }
     };
     box.appendChild(el);
   }
@@ -213,8 +235,12 @@ function renderGrid() {
     state.tiles.pop();
   }
   if (!state.tiles.length) {
-    grid.innerHTML = '<div class="empty"><div class="big">从左侧选择一台桌面开始</div>'
-      + '<div>每个格子经手机下发的凭据直连官方云，是独立完整会话页，可同时监控 / 操作多台桌面</div></div>';
+    const v4Only = state.devices.length > 0 && state.devices.every(isV4);
+    grid.innerHTML = v4Only
+      ? '<div class="empty"><div class="big">v4 设备使用独立窗口</div>'
+        + '<div>左侧点击设备即可按屏幕平铺打开；第一次登录 Z.ai / BigModel 后，所有窗口共享登录态</div></div>'
+      : '<div class="empty"><div class="big">从左侧选择一台桌面开始</div>'
+        + '<div>每个格子经手机下发的凭据直连官方云，是独立完整会话页，可同时监控 / 操作多台桌面</div></div>';
     return;
   }
   grid.innerHTML = '';
@@ -284,9 +310,78 @@ function renderTileBars() {
 
 function machineKeyOf(d) { return d.mid || ('name:' + d.name); }
 
+// v4 页面把登录态放在 zcode.z.ai 的 localStorage；iframe 在局域网 IP 下是第三方上下文，
+// localStorage 被分区，OAuth 弹窗读不到 pending login，必然 CSRF。独立顶层窗口共享同源
+// localStorage，登录一次即可给所有窗口复用，所以 v4 默认走窗口模式。
+function isV4(d) {
+  return !!(d && d.url && d.url.indexOf('/remote/v4') !== -1);
+}
+
+function windowRect(index, total) {
+  const sw = (screen.availWidth || screen.width || 1440);
+  const sh = (screen.availHeight || screen.height || 900);
+  const n = Math.max(1, total || (state.windows.size + 1));
+  const cols = Math.ceil(Math.sqrt(n));
+  const rows = Math.ceil(n / cols);
+  const w = Math.max(480, Math.floor(sw / cols));
+  const h = Math.max(360, Math.floor(sh / rows));
+  const col = index % cols;
+  const row = Math.floor(index / cols) % rows;
+  return { w, h, x: Math.max(0, Math.min(sw - w, col * w)), y: Math.max(0, Math.min(sh - h, row * h)) };
+}
+
+function openDeviceWindow(device, index, total) {
+  const key = machineKeyOf(device);
+  const existing = state.windows.get(key);
+  if (existing && !existing.win.closed) {
+    try { existing.win.focus(); } catch (e) {}
+    toast(device.name + ' 的窗口已在前台');
+    return;
+  }
+  closeTileFor(device);
+  const slot = index == null ? state.windows.size : index;
+  const rect = windowRect(slot, total || (state.windows.size + 1));
+  const name = 'zcode_' + String(key).replace(/[^a-zA-Z0-9_-]/g, '_');
+  // 保留窗口句柄用于 focus/关闭检测；不传 noopener（官方页可信，且需要共享同源登录态）。
+  const win = window.open(device.url, name,
+    'popup=yes,width=' + rect.w + ',height=' + rect.h + ',left=' + rect.x + ',top=' + rect.y + ',resizable=yes,scrollbars=yes');
+  if (!win) {
+    toast('浏览器拦截了弹窗，请允许本站弹出窗口后重试');
+    return;
+  }
+  state.windows.set(key, { win, device });
+  try { win.focus(); } catch (e) {}
+  renderMeta();
+  renderSidebar();
+  toast('已在新窗口打开；Z.ai/BigModel 登录一次后所有窗口共享');
+}
+
+function openAllWindows() {
+  const list = state.devices.filter(isV4);
+  if (!list.length) {
+    toast('没有 v4 设备；旧版 v3 设备请用格子模式');
+    return;
+  }
+  list.forEach((d, i) => openDeviceWindow(d, i, list.length));
+  toast('正在打开 ' + list.length + ' 个窗口；若被浏览器拦截，请允许弹窗后逐个点左侧设备');
+}
+
+function reloadAllWindows() {
+  let n = 0;
+  for (const [, entry] of state.windows) {
+    if (entry.win.closed) continue;
+    try { entry.win.location.href = entry.device.url; n += 1; } catch (e) {}
+  }
+  toast(n ? '已刷新 ' + n + ' 个窗口，登录态会自动复用' : '没有已打开的窗口');
+}
+
 // 同一桌面的 relay 终端槽位只有一个：PC 侧同一时间只保留一个连接入口。
-// 打开格子 → 关掉之前为它弹出的新窗口；弹出新窗口 → 关掉（并移除）对应格子。
+// v4 用顶层窗口（共享登录态）；v3 保留原来的 iframe 格子。
 function openPopout(device) {
+  if (isV4(device)) {
+    openDeviceWindow(device);
+    return;
+  }
   const key = machineKeyOf(device);
   closeTileFor(device);
   try { state.popped[key] && !state.popped[key].closed && state.popped[key].close(); } catch {}
@@ -304,6 +399,10 @@ function closeTileFor(device) {
 }
 
 function openTile(device) {
+  if (isV4(device)) {
+    openDeviceWindow(device);
+    return;
+  }
   const key = machineKeyOf(device);
   try { state.popped[key] && !state.popped[key].closed && state.popped[key].close(); } catch {}
   state.popped[key] = null;
@@ -343,7 +442,7 @@ function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
-for (const btn of document.querySelectorAll('.layout-btn')) {
+for (const btn of document.querySelectorAll('.layout-btn[data-g]')) {
   btn.onclick = () => {
     for (const b of document.querySelectorAll('.layout-btn')) b.classList.remove('active');
     btn.classList.add('active');
@@ -351,6 +450,20 @@ for (const btn of document.querySelectorAll('.layout-btn')) {
     renderGrid();
   };
 }
+document.getElementById('openall').onclick = openAllWindows;
+document.getElementById('reloadall').onclick = reloadAllWindows;
+
+// 关闭的窗口从计数中移除（跨域只能看 closed，不能读内容）。
+setInterval(() => {
+  let changed = false;
+  for (const [key, entry] of state.windows) {
+    if (entry.win.closed) {
+      state.windows.delete(key);
+      changed = true;
+    }
+  }
+  if (changed) { renderMeta(); renderSidebar(); }
+}, 2000);
 
 // 安全上下文检测：http://局域网IP 父页面会让 https iframe 丢失 WebCrypto（isSecureContext=false），
 // 官方会话页将无法完成认证。提示一次性浏览器配置；独立标签页模式不受影响。
