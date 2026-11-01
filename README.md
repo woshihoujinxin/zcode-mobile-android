@@ -15,8 +15,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/woshihoujinxin/zcode-mobile-android/raw/main/releases/zcode-mobile-0.6.1.apk">
-    <img src="https://img.shields.io/badge/下载_APK-v0.6.1-2ea44f?style=for-the-badge&logo=android&logoColor=white" alt="下载 APK">
+  <a href="https://github.com/woshihoujinxin/zcode-mobile-android/raw/main/releases/zcode-mobile-0.6.2.apk">
+    <img src="https://img.shields.io/badge/下载_APK-v0.6.2-2ea44f?style=for-the-badge&logo=android&logoColor=white" alt="下载 APK">
   </a>
   <img src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?style=for-the-badge&logo=android&logoColor=white" alt="Android 8.0+">
   <img src="https://img.shields.io/badge/Java-17-ED8B00?style=for-the-badge&logo=openjdk&logoColor=white" alt="Java 17">
@@ -31,13 +31,15 @@
 
 ## 📲 下载安装
 
-**v0.6.1** · Android 8.0+ · 约 5.7 MB · debug 签名
+**v0.6.2** · Android 8.0+ · 约 5.7 MB · debug 签名
 
 <p align="center">
-  <a href="https://github.com/woshihoujinxin/zcode-mobile-android/raw/main/releases/zcode-mobile-0.6.1.apk"><b>⬇️ 下载 zcode-mobile-0.6.1.apk</b></a>
+  <a href="https://github.com/woshihoujinxin/zcode-mobile-android/raw/main/releases/zcode-mobile-0.6.2.apk"><b>⬇️ 下载 zcode-mobile-0.6.2.apk</b></a>
 </p>
 
 > 首次安装需允许「安装未知来源应用」；体验包使用 debug 签名，如需公开分发请替换为正式签名。
+>
+> ZCode 3.17+ 的 v4 二维码已改为 `sid + mid + name + app_version`（无 hash），本版已兼容；旧版 v3（sid + hash）仍支持。
 
 ## 🚀 三分钟上手
 

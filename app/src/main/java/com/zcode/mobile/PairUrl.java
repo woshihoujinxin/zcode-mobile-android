@@ -6,9 +6,11 @@ import android.net.Uri;
  * 校验并规范化「Web 远程控制」配对 URL。
  *
  * 二维码内容为官方手机远控页地址 + 配对参数（逆向自官方桌面版 buildWebRemoteControlExternalQrUrl）：
- *   https://zcode.z.ai/remote/v4?sid=<deviceSid>&hash=<passHash>&t=...&mid=...&name=...
+ *   v3：https://zcode.z.ai/remote/v3?sid=<deviceSid>&hash=<passHash>&t=...&mid=...&name=...
+ *   v4（ZCode 3.17+）：https://zcode.z.ai/remote/v4?sid=<deviceSid>&mid=...&name=...&app_version=...
  *
- * 出于防二维码劫持考虑，只接受官方域名 + 必须携带 sid 与 hash。
+ * v4 官方已移除 hash/t，只凭 sid 由 relay 鉴权；v3 仍要求 sid + hash。
+ * 出于防二维码劫持考虑，只接受官方域名，且必须携带 sid（v3 另需 hash）。
  */
 public final class PairUrl {
     private static final String[] ALLOWED_HOSTS = {"zcode.z.ai", "zcode.chatglm.site", "www.zcode.z.ai"};
@@ -115,9 +117,17 @@ public final class PairUrl {
             return null;
         }
         String sid = uri.getQueryParameter("sid");
-        String hash = uri.getQueryParameter("hash");
-        if (sid == null || sid.trim().isEmpty() || hash == null || hash.trim().isEmpty()) {
+        if (sid == null || sid.trim().isEmpty()) {
             return null;
+        }
+        String path = uri.getPath();
+        boolean isV4 = path != null
+                && (path.equals("/remote/v4") || path.startsWith("/remote/v4/"));
+        if (!isV4) {
+            String hash = uri.getQueryParameter("hash");
+            if (hash == null || hash.trim().isEmpty()) {
+                return null;
+            }
         }
         return trimmed;
     }
