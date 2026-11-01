@@ -8,6 +8,7 @@ import android.os.Bundle;
 import android.text.InputType;
 import android.text.TextUtils;
 import android.view.View;
+import android.webkit.CookieManager;
 import android.webkit.HttpAuthHandler;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -41,6 +42,29 @@ public class RemoteActivity extends AppCompatActivity {
 
     public static final String EXTRA_DEVICE_ID = "device_id";
 
+    /**
+     * OAuth 登录跳转白名单：只用于 WebView 内导航，不参与二维码校验。
+     * 官方 OAuth 会跳到 chat.z.ai，再回调 zcode.z.ai；若把 chat.z.ai 交给系统浏览器，
+     * 回调页拿不到原 WebView 里的 pending login（localStorage），就会报 OAuth CSRF 检测失败。
+     */
+    private static final String[] AUTH_HOSTS = {
+            "chat.z.ai", "z.ai", "www.z.ai", "api.z.ai",
+            "bigmodel.cn", "www.bigmodel.cn", "open.bigmodel.cn"
+    };
+
+    private static boolean isAuthHost(String host) {
+        if (host == null) {
+            return false;
+        }
+        String normalized = host.trim().toLowerCase();
+        for (String allowed : AUTH_HOSTS) {
+            if (normalized.equals(allowed)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** 当前活跃实例（同进程）。群控台启动时释放手机端会话，避免与 PC 端争夺唯一终端槽位。 */
     private static RemoteActivity activeInstance;
 
@@ -61,6 +85,8 @@ public class RemoteActivity extends AppCompatActivity {
     private boolean directMode;
     /** 预检完成前不加载官方页，避免凭据已失效时闪过一屏英文错误。 */
     private boolean pendingPrecheck = true;
+    /** OAuth CSRF 失败页只自动点一次「重新登录」，避免死循环。 */
+    private boolean autoReloginTried;
 
     private ValueCallback<Uri[]> filePathCallback;
     private final ActivityResultLauncher<Intent> fileChooserLauncher =
@@ -169,6 +195,10 @@ public class RemoteActivity extends AppCompatActivity {
         settings.setAllowFileAccess(false);
         settings.setAllowContentAccess(false);
         settings.setSupportMultipleWindows(false);
+        settings.setJavaScriptCanOpenWindowsAutomatically(true);
+        CookieManager cookieManager = CookieManager.getInstance();
+        cookieManager.setAcceptCookie(true);
+        cookieManager.setAcceptThirdPartyCookies(webView, true);
         // 官方页为纯 https 资源，禁止降级到 http 混合内容。
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         webView.setBackgroundColor(0xFF0D0D0D);
@@ -187,7 +217,8 @@ public class RemoteActivity extends AppCompatActivity {
                             || (pageHost != null && host.endsWith("." + pageHost)))) {
                         return false;
                     }
-                } else if (host != null && PairUrl.isAllowedHost(host)
+                } else if (host != null
+                        && (PairUrl.isAllowedHost(host) || isAuthHost(host))
                         && "https".equalsIgnoreCase(uri.getScheme())) {
                     return false;
                 }
@@ -222,6 +253,9 @@ public class RemoteActivity extends AppCompatActivity {
                     prefStore.setCredStatus(deviceId, CredentialHealth.STATUS_VALID);
                     // 每页就绪后重挂下载拦截（SPA 路由会换文档的情况也已覆盖）。
                     view.evaluateJavascript(DshDownloader.clickInterceptorScript(), null);
+                } else {
+                    maybeAutoRelogin(view);
+                    maybeMarkV4Valid(view, url);
                 }
             }
 
@@ -320,6 +354,86 @@ public class RemoteActivity extends AppCompatActivity {
                 })
                 .setNegativeButton(R.string.dialog_cancel, (d, w) -> handler.cancel())
                 .show();
+    }
+
+    private static final String AUTO_RELOGIN_JS =
+            "(function(){try{"
+                    + "var t=(document.body&&document.body.innerText)||'';"
+                    + "if(t.indexOf('OAuth CSRF')<0&&t.indexOf('登录失败')<0)return 'no';"
+                    + "if(window.__zcodeAutoRelogin)return 'tried';"
+                    + "var els=document.querySelectorAll('button,a,div,span');"
+                    + "for(var i=0;i<els.length;i++){var e=els[i];"
+                    + "if(((e.innerText||'').trim())==='重新登录'){"
+                    + "window.__zcodeAutoRelogin=true;"
+                    + "var b=e.closest?e.closest('button'):null;(b||e).click();return 'clicked';}}"
+                    + "}catch(e){}return 'no';})()";
+
+    private static final String STATUS_CHECK_JS =
+            "(function(){try{"
+                    + "var t=(document.body&&document.body.innerText)||'';"
+                    + "if(/OAuth CSRF|登录失败|手机连接已失效|Missing or invalid|重新登录/.test(t))return 'error';"
+                    + "if(t.trim().length<20)return 'wait';"
+                    + "return 'ok';"
+                    + "}catch(e){return 'wait';}})()";
+
+    /** 官方页 OAuth 首次回调偶发 CSRF 失败；自动点一次「重新登录」，避免用户手动再点。 */
+    private void maybeAutoRelogin(WebView view) {
+        checkAutoRelogin(view, 0);
+    }
+
+    private void checkAutoRelogin(WebView view, int attempt) {
+        if (autoReloginTried) {
+            return;
+        }
+        view.postDelayed(() -> {
+            if (isFinishing() || isDestroyed() || autoReloginTried) {
+                return;
+            }
+            view.evaluateJavascript(AUTO_RELOGIN_JS, value -> {
+                if ("\"clicked\"".equals(value)) {
+                    autoReloginTried = true;
+                } else if (attempt < 2) {
+                    // 错误页可能由异步 OAuth 回调渲染，晚一点再检查。
+                    checkAutoRelogin(view, attempt + 1);
+                }
+            });
+        }, attempt == 0 ? 1200 : 1800);
+    }
+
+    /**
+     * v4 二维码没有 hash，RelayProbe 无法预检；页面加载完成后按官方页状态回写健康度：
+     * 无登录/失效错误 → VALID（绿灯），出现错误页 → UNKNOWN（灰灯）。
+     */
+    private void maybeMarkV4Valid(WebView view, String url) {
+        if (url == null || !url.contains("/remote/v4")) {
+            return;
+        }
+        String sid = PairUrl.extractDeviceSid(remoteUrl);
+        if (sid == null) {
+            return;
+        }
+        checkV4Page(view, url, sid, 0);
+    }
+
+    private void checkV4Page(WebView view, String url, String sid, int attempt) {
+        view.postDelayed(() -> {
+            if (isFinishing() || isDestroyed()) {
+                return;
+            }
+            String current = view.getUrl();
+            if (current == null || !current.equals(url)) {
+                return;
+            }
+            view.evaluateJavascript(STATUS_CHECK_JS, value -> {
+                if ("\"ok\"".equals(value)) {
+                    prefStore.setCredStatus(sid, CredentialHealth.STATUS_VALID);
+                } else if ("\"error\"".equals(value)) {
+                    prefStore.setCredStatus(sid, CredentialHealth.STATUS_UNKNOWN);
+                } else if (attempt < 2) {
+                    checkV4Page(view, url, sid, attempt + 1);
+                }
+            });
+        }, 2500);
     }
 
     /** 打开官方页之前先验证凭据：VALID/UNKNOWN 直接进入；STALE 停下给重新扫码引导。 */
